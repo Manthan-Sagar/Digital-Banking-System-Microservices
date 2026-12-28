@@ -27,6 +27,7 @@ A backend implementation of a core banking platform built on microservices. The 
 - [Project Structure](#project-structure)
 - [Local Setup](#local-setup)
 - [Testing the Flows](#testing-the-flows)
+- [Kafka vs HTTP benchmarks](benchmark/README.md)
 - [Roadmap](#roadmap)
 
 ---
@@ -611,6 +612,28 @@ cd api-gateway && ./mvnw spring-boot:run
 ```
 
 > **Windows:** replace `./mvnw` with `mvnw.cmd`
+
+---
+
+### 5. Run the ApexBank dashboard
+
+With Node.js 22.12+ or 24 installed, run these commands from the project root.
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Open the local URL printed by Vite. Demo mode works without Docker or the Java services. Reloading clears simulated activity.
+
+For live data, choose **Accounts → Connect account** or **Create account**. Vite proxies `/api/v1` to `http://127.0.0.1:8080` by default. Set `APEX_GATEWAY` to override it. The browser remembers the account number in session storage. Account lookup has no authentication, so keep this setup local.
+
+The history API lists outgoing transfers. Open a pending transfer to enter the OTP from the notification service log. Payments show checkout activity for the current session. For final payment status, configure Razorpay to deliver webhooks to `/api/v1/payments/webhook` on the gateway.
+
+Run `npm run build` for a production bundle. Run `npm test` with Google Chrome installed to check the dashboard with Playwright. The tests use simulated data and a stubbed checkout.
+
+Demo portraits come from [Random User Generator](https://randomuser.me/photos).
 
 ---
 

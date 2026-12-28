@@ -2,6 +2,7 @@ package com.banking.transactionservice.controller;
 
 import com.banking.transactionservice.dto.TransactionResponse;
 import com.banking.transactionservice.dto.TransferRequest;
+import com.banking.transactionservice.exception.TransferExecutionException;
 import com.banking.transactionservice.service.TransactionService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -53,5 +54,12 @@ public class TransactionController {
                 transactionId);
         return ResponseEntity.ok(
                 transactionService.verifyOTP(transactionId, otp));
+    }
+
+    @ExceptionHandler(TransferExecutionException.class)
+    public ResponseEntity<TransactionResponse> handleTransferExecutionException(
+            TransferExecutionException ex) {
+        return ResponseEntity.status(ex.getStatus())
+                .body(ex.getTransactionResponse());
     }
 }

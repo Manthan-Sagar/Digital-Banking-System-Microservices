@@ -1,0 +1,11 @@
+{
+  "name": "heavy",
+  "description": "Sustained bounded heavy load (400 disjoint transfers over 20s).",
+  "executor": "constant-arrival-rate",
+  "rate": 20,
+  "timeUnit": "1s",
+  "duration": "20s",
+  "preAllocatedVUs": 30,
+  "maxVUs": 80,
+  "suggestedPairs": 450
+}

@@ -67,8 +67,9 @@ public class AccountController {
     @PutMapping("/{accountNumber}/credit")
     public ResponseEntity<String> creditBalance(
             @PathVariable String accountNumber,
-            @RequestParam BigDecimal amount) {
-        accountService.creditBalance(accountNumber, amount);
+            @RequestParam BigDecimal amount,
+            @RequestParam(defaultValue = "false") boolean refund) {
+        accountService.creditBalance(accountNumber, amount, refund ? "refund" : "http");
         return ResponseEntity.ok("Balance credited successfully");
     }
 }

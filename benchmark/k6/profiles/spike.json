@@ -1,0 +1,16 @@
+{
+  "name": "spike",
+  "description": "Bounded spike ramp 5 -> 40 -> 5 req/s over 30s (~763 transfers).",
+  "executor": "ramping-arrival-rate",
+  "startRate": 5,
+  "timeUnit": "1s",
+  "stages": [
+    { "target": 5, "duration": "5s" },
+    { "target": 40, "duration": "5s" },
+    { "target": 40, "duration": "10s" },
+    { "target": 5, "duration": "10s" }
+  ],
+  "preAllocatedVUs": 40,
+  "maxVUs": 120,
+  "suggestedPairs": 820
+}

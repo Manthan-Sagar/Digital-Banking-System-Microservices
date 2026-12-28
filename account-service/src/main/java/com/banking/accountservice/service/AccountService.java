@@ -6,6 +6,8 @@ import com.banking.accountservice.model.Account;
 import com.banking.accountservice.model.AccountStatus;
 import com.banking.accountservice.model.AccountType;
 import com.banking.accountservice.repository.AccountRepository;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -26,6 +28,7 @@ import java.util.Map;
 public class AccountService {
 
     private final AccountRepository accountRepository;
+    private final MeterRegistry meterRegistry;
     private static SecureRandom secureRandom = new SecureRandom();
 
 
@@ -82,29 +85,47 @@ public class AccountService {
     @Transactional
     public void deductBalance(String accountNumber, BigDecimal amount) {
         log.info("Deducting {} from account: {}", amount, accountNumber);
-        Account account = findByAccountNumber(accountNumber);
+        try {
+            Account account = findByAccountNumber(accountNumber);
 
-        if (account.getStatus() != AccountStatus.ACTIVE) {
-            throw new AccountNotActiveException("Account is not active: " + accountNumber);
+            if (account.getStatus() != AccountStatus.ACTIVE) {
+                throw new AccountNotActiveException("Account is not active: " + accountNumber);
+            }
+
+            if (account.getBalance().compareTo(amount) < 0) {
+                throw new InsufficientBalanceException("Insufficient balance");
+            }
+
+            account.setBalance(account.getBalance().subtract(amount));
+            accountRepository.save(account);
+            meterRegistry.counter("banking_account_deduct_total", "outcome", "ok").increment();
+            log.info("Balance deducted. New balance: {}", account.getBalance());
+        } catch (RuntimeException e) {
+            meterRegistry.counter("banking_account_deduct_total", "outcome", "error").increment();
+            throw e;
         }
-
-        if (account.getBalance().compareTo(amount) < 0) {
-            throw new InsufficientBalanceException("Insufficient balance");
-        }
-
-        account.setBalance(account.getBalance().subtract(amount));
-        accountRepository.save(account);
-        log.info("Balance deducted. New balance: {}", account.getBalance());
     }
 
 
     @Transactional
-    public void creditBalance(String accountNumber, BigDecimal amount) {
-        log.info("Crediting {} to account: {}", amount, accountNumber);
-        Account account = findByAccountNumber(accountNumber);
-        account.setBalance(account.getBalance().add(amount));
-        accountRepository.save(account);
-        log.info("Balance credited. New balance: {}", account.getBalance());
+    public void creditBalance(String accountNumber, BigDecimal amount, String source) {
+        log.info("Crediting {} to account: {} (source={})", amount, accountNumber, source);
+        Timer.Sample sample = Timer.start(meterRegistry);
+        String outcome = "error";
+        try {
+            Account account = findByAccountNumber(accountNumber);
+            account.setBalance(account.getBalance().add(amount));
+            accountRepository.save(account);
+            outcome = "ok";
+            log.info("Balance credited. New balance: {}", account.getBalance());
+        } finally {
+            meterRegistry.counter("banking_account_credit_total", "source", source, "outcome", outcome).increment();
+            sample.stop(Timer.builder("banking_account_credit_seconds")
+                    .tag("source", source)
+                    .publishPercentiles(0.5, 0.95, 0.99)
+                    .publishPercentileHistogram()
+                    .register(meterRegistry));
+        }
     }
 
 
@@ -116,7 +137,7 @@ public class AccountService {
             BigDecimal amount = new BigDecimal(payload.get("amount").toString());
 
             log.info("Crediting account: {} amount: {}", receiverAccount, amount);
-            creditBalance(receiverAccount, amount);
+            creditBalance(receiverAccount, amount, "kafka");
         } catch (Exception e) {
             log.error("Error crediting account: {}", e.getMessage());
         }

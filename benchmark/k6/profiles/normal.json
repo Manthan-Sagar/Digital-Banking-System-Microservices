@@ -1,0 +1,11 @@
+{
+  "name": "normal",
+  "description": "Steady bounded baseline load (100 disjoint transfers over 20s).",
+  "executor": "constant-arrival-rate",
+  "rate": 5,
+  "timeUnit": "1s",
+  "duration": "20s",
+  "preAllocatedVUs": 10,
+  "maxVUs": 30,
+  "suggestedPairs": 120
+}

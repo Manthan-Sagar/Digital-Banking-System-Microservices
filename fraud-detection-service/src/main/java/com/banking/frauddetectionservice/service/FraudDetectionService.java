@@ -2,6 +2,8 @@ package com.banking.frauddetectionservice.service;
 
 import com.banking.frauddetectionservice.client.AccountServiceClient;
 import com.banking.frauddetectionservice.model.FraudCheckResult;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -23,6 +25,7 @@ public class FraudDetectionService {
     private final AccountServiceClient accountServiceClient;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final RedisTemplate<String, String> redisTemplate;
+    private final MeterRegistry meterRegistry;
 
     @Value("${fraud.max-transactions-per-minute}")
     private int maxTransactionsPerMinute;
@@ -36,19 +39,39 @@ public class FraudDetectionService {
     private static final String VERIFICATION_REQUIRED_TOPIC = "verification.required";
     private static final String FRAUD_CHECK_CLEAN_RESULT_TOPIC = "fraud.check.clean";
 
+    public FraudCheckResult evaluateTransaction(Map<String, Object> payload, String mode) {
+        Timer.Sample sample = Timer.start(meterRegistry);
+        String resultTag = "error";
+        try {
+            String transactionId = (String) payload.get("transactionId");
+            String accountNumber = (String) payload.get("senderAccountNumber");
+            BigDecimal amount = new BigDecimal(payload.get("amount").toString());
+
+            // Fetch real balance from Account Service
+            BigDecimal senderBalance = accountServiceClient.getBalance(accountNumber);
+
+            log.info("Checking transaction: {} account: {} amount: {} balance: {} (mode={})",
+                    transactionId, accountNumber, amount, senderBalance, mode);
+
+            FraudCheckResult result = performFraudChecks(accountNumber, amount, senderBalance);
+            resultTag = result.isFraud() ? "flagged" : "clean";
+            return result;
+        } finally {
+            meterRegistry.counter("banking_fraud_checks_total", "mode", mode, "result", resultTag).increment();
+            sample.stop(Timer.builder("banking_fraud_check_seconds")
+                    .tag("mode", mode)
+                    .publishPercentiles(0.5, 0.95, 0.99)
+                    .publishPercentileHistogram()
+                    .register(meterRegistry));
+        }
+    }
+
     public void checkTransaction(Map<String,Object> payload){
         String transactionId = (String)payload.get("transactionId");
         String accountNumber = (String)payload.get("senderAccountNumber");
         BigDecimal amount = new BigDecimal(payload.get("amount").toString());
 
-
-        // Fetch real balance from Account Service
-        BigDecimal senderBalance = accountServiceClient.getBalance(accountNumber);
-
-        log.info("Checking transaction: {} account: {} amount: {} balance: {}",
-                transactionId, accountNumber, amount, senderBalance);
-
-        FraudCheckResult result = performFraudChecks(accountNumber, amount, senderBalance);
+        FraudCheckResult result = evaluateTransaction(payload, "kafka");
 
         if(result.isFraud()){
 

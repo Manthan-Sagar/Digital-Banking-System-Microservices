@@ -1,5 +1,6 @@
 package com.banking.notificationservice.service;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -13,12 +14,19 @@ import java.util.Map;
 @Slf4j
 public class NotificationService {
 
+        private final MeterRegistry meterRegistry;
+
         /**
          * Transaction completed — debit sender, credit receiver.
          */
         @KafkaListener(topics = "transaction.completed")
         public void consumeTransactionCompleted(
                         @Payload Map<String, Object> payload) {
+                notifyTransactionCompleted(payload, "kafka");
+        }
+
+        public void notifyTransactionCompleted(Map<String, Object> payload, String mode) {
+                String outcome = "error";
                 try {
                         String senderAccount = (String) payload
                                         .get("senderAccountNumber");
@@ -33,16 +41,25 @@ public class NotificationService {
                         sendAlert(receiverAccount, "CREDIT ALERT",
                                         String.format("₹%s credited to account %s",
                                                         amount, receiverAccount));
-
+                        outcome = "ok";
                 } catch (Exception e) {
                         log.error("Error sending transaction notification: {}",
                                         e.getMessage());
+                } finally {
+                        meterRegistry.counter("banking_notifications_total",
+                                        "event_type", "transaction.completed", "mode", mode, "outcome", outcome)
+                                        .increment();
                 }
         }
 
         @KafkaListener(topics = "fraud.detected")
         public void consumeFraudDetected(
                         @Payload Map<String, Object> payload) {
+                notifyFraudDetected(payload, "kafka");
+        }
+
+        public void notifyFraudDetected(Map<String, Object> payload, String mode) {
+                String outcome = "error";
                 try {
                         String accountNumber = (String) payload.get("accountNumber");
                         String reason = (String) payload.get("reason");
@@ -54,15 +71,24 @@ public class NotificationService {
                                                                         "Reason: %s. " +
                                                                         "Please contact your bank immediately.",
                                                         accountNumber, reason));
-
+                        outcome = "ok";
                 } catch (Exception e) {
                         log.error("Error sending fraud alert: {}", e.getMessage());
+                } finally {
+                        meterRegistry.counter("banking_notifications_total",
+                                        "event_type", "fraud.detected", "mode", mode, "outcome", outcome)
+                                        .increment();
                 }
         }
 
         @KafkaListener(topics = "transaction.otp.generated")
         public void consumeOtpGenerated(
                         @Payload Map<String, Object> payload) {
+                notifyOtpGenerated(payload, "kafka");
+        }
+
+        public void notifyOtpGenerated(Map<String, Object> payload, String mode) {
+                String outcome = "error";
                 try {
                         String accountNumber = (String) payload.get("accountNumber");
                         String otp = (String) payload.get("otp");
@@ -81,16 +107,25 @@ public class NotificationService {
                                                                         "If this wasn't you — ignore this message. " +
                                                                         "Transaction will be cancelled and amount refunded automatically.",
                                                         reason, amount, otp, transactionId, otp));
-
+                        outcome = "ok";
                 } catch (Exception e) {
                         log.error("Error sending OTP notification: {}",
                                         e.getMessage());
+                } finally {
+                        meterRegistry.counter("banking_notifications_total",
+                                        "event_type", "transaction.otp.generated", "mode", mode, "outcome", outcome)
+                                        .increment();
                 }
         }
 
         @KafkaListener(topics = "transaction.refunded")
         public void consumeTransactionRefunded(
                         @Payload Map<String, Object> payload) {
+                notifyTransactionRefunded(payload, "kafka");
+        }
+
+        public void notifyTransactionRefunded(Map<String, Object> payload, String mode) {
+                String outcome = "error";
                 try {
                         String senderAccount = (String) payload
                                         .get("senderAccountNumber");
@@ -103,10 +138,14 @@ public class NotificationService {
                                                                         "Reason: %s. " +
                                                                         "₹%s has been refunded to account %s.",
                                                         amount, reason, amount, senderAccount));
-
+                        outcome = "ok";
                 } catch (Exception e) {
                         log.error("Error sending refund notification: {}",
                                         e.getMessage());
+                } finally {
+                        meterRegistry.counter("banking_notifications_total",
+                                        "event_type", "transaction.refunded", "mode", mode, "outcome", outcome)
+                                        .increment();
                 }
         }
 

@@ -13,14 +13,20 @@ public interface AccountServiceClient {
 
 
     @PutMapping("/api/v1/accounts/{accountNumber}/deduct")
-    String deductBalance(@PathVariable String accountNumber,
+    void deductBalance(@PathVariable String accountNumber,
                          @RequestParam BigDecimal amount);
 
 
     @PutMapping("/api/v1/accounts/{accountNumber}/credit")
-    String creditBalance(@PathVariable String accountNumber,
+    void creditBalance(@PathVariable String accountNumber,
                          @RequestParam BigDecimal amount);
+
+    @PutMapping(value = "/api/v1/accounts/{accountNumber}/credit", params = "refund=true")
+    void refundBalance(@PathVariable String accountNumber, @RequestParam BigDecimal amount);
 
     @GetMapping("/api/v1/accounts/{accountNumber}/balance")
     BigDecimal getBalance(@PathVariable String accountNumber);
+
+    @PutMapping("/api/v1/accounts/{accountNumber}/block")
+    void blockAccount(@PathVariable String accountNumber);
 }
