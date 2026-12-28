@@ -1,753 +1,257 @@
-# Digital Banking System — Microservices
+# ApexBank · Digital Banking System
 
-[![Java](https://img.shields.io/badge/Java-25-orange.svg?logo=openjdk)](https://openjdk.org/)
-[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.1.1-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Spring Cloud](https://img.shields.io/badge/Spring%20Cloud-2025.1.2-blue.svg?logo=spring)](https://spring.io/projects/spring-cloud)
-[![Apache Kafka](https://img.shields.io/badge/Apache%20Kafka-7.4.0-black.svg?logo=apachekafka)](https://kafka.apache.org/)
-[![Redis](https://img.shields.io/badge/Redis-Latest-red.svg?logo=redis)](https://redis.io/)
-[![MySQL](https://img.shields.io/badge/MySQL-8.0-blue.svg?logo=mysql)](https://www.mysql.com/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg?logo=docker)](https://www.docker.com/)
+ApexBank is a local banking application built with **Java 25, Spring Boot 4.1.1 and React**. Create accounts, send money and follow a transfer from the initial debit through fraud screening to the recipient’s balance.
 
-A backend implementation of a core banking platform built on microservices. The system handles money transfers across distributed services without a shared database, using the **SAGA choreography pattern** to keep data consistent. It includes a real-time fraud detection engine, Redis-based rate limiting at the gateway, and a Razorpay payment integration.
+[Try the dashboard](#try-the-dashboard) · [Run the backend](#run-the-backend) · [Trace a transfer](#how-transfers-work) · [Benchmark results](benchmark/RESULTS.md) · [API reference](#api-reference)
 
----
+![ApexBank demo dashboard showing an INR balance, quick transfers, recent transactions and spending over seven days](docs/dashboard.png)
 
-## Table of Contents
+## Why Kafka?
 
-- [System Overview](#system-overview)
-- [Services](#services)
-- [How a Transfer Works (SAGA)](#how-a-transfer-works-saga)
-- [Fraud Detection](#fraud-detection)
-- [Rate Limiting](#rate-limiting)
-- [Razorpay Integration](#razorpay-integration)
-- [Kafka Topics](#kafka-topics)
-- [Database Schema](#database-schema)
-- [API Reference](#api-reference)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [Local Setup](#local-setup)
-- [Testing the Flows](#testing-the-flows)
-- [Kafka vs HTTP benchmarks](benchmark/README.md)
-- [Roadmap](#roadmap)
+What happens when the bank debits the sender **while fraud screening is offline**? ApexBank includes a synchronous HTTP version of the transfer flow so you can run the same experiment with and without Kafka carrying the transfer events.
 
----
+| Fraud service offline | Kafka, the default | Synchronous HTTP, benchmark only |
+| --- | --- | --- |
+| Submit eight transfers | All eight returned `201 PROCESSING` | All eight returned `503` |
+| While screening was unavailable | Eight transfers queued for screening | All eight senders received refunds |
+| After restart | All eight recipients were credited and consumer lag returned to zero | The original requests stayed failed |
+| Four new transfers after recovery | Four completed | Four completed |
 
-## System Overview
+In the [local benchmark](benchmark/RESULTS.md), the runner confirmed all eight Kafka credits within **18.28 seconds** of starting recovery, including JVM startup. Across six separate k6 load runs, all **2,527 transfers** reconciled against individual sender and recipient balances.
 
-```
-                        +-------------+
-                        |   Client    |
-                        +------+------+
-                               | HTTP
-                        +------v------+
-                        | API Gateway |  <- Rate limiting (Redis)
-                        |  Port 8080  |
-                        +--+---+---+--+
-                           |   |   |
-           +---------------+   |   +---------------+
-           |                   |                   |
-    +------v-----+   +---------v----+   +----------v---+
-    |  Account   |   | Transaction  |   |   Payment    |
-    |  Service   |   |   Service    |   |   Service    |
-    |  Port 8081 |   |  Port 8082   |   |  Port 8083   |
-    +------+-----+   +------+-------+   +------+-------+
-           |                |                   |
-      account_db       transaction_db       payment_db
-           |                |                   |
-           +----------------+-------------------+
-                            |
-                     +------v------+
-                     |    Kafka    |  <- Event bus
-                     +------+------+
-                    +-------+--------+
-             +------v-----+   +------v------+
-             |   Fraud    |   |Notification |
-             | Detection  |   |   Service   |
-             |  Port 8084 |   |  Port 8085  |
-             +------------+   +-------------+
-```
+Kafka had a lower median API response time in all three workloads, but a higher p95 at normal load. The two APIs respond at different points in the transfer. These measurements show how long the client waits for a response. They do not establish which path settles money faster.
 
-**Key design decisions:**
+## Try the dashboard
 
-- **No shared database** — each service owns its data; services talk to each other via Kafka events or Feign HTTP calls.
-- **Async by default** — the transfer API responds immediately with `PROCESSING`, the rest happens in the background via Kafka.
-- **Redis** is used for three things: gateway rate limiting, OTP storage (with TTL), and fraud velocity counters.
-
----
-
-## Services
-
-| Service | Port | Storage | What it does |
-| :--- | :---: | :---: | :--- |
-| `api-gateway` | `8080` | Redis | Routes requests, enforces IP-based rate limits |
-| `account-service` | `8081` | MySQL | Creates accounts, manages balances, handles blocking |
-| `transaction-service` | `8082` | MySQL + Redis | Coordinates fund transfers via SAGA, handles OTP |
-| `fraud-detection-service` | `8084` | Redis + Feign | Runs fraud checks on every transaction |
-| `payment-service` | `8083` | MySQL | Creates Razorpay orders, processes webhooks |
-| `notification-service` | `8085` | — | Consumes Kafka events and sends alerts |
-
----
-
-## How a Transfer Works (SAGA)
-
-The core problem: transferring money involves two accounts in separate databases. If we debit one and the credit fails, we need a way to undo the debit. This is what the SAGA pattern solves.
-
-### The Happy Path
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant GW as API Gateway
-    participant TS as Transaction Service
-    participant AS as Account Service
-    participant FS as Fraud Service
-    participant KF as Kafka
-
-    User->>GW: POST /api/v1/transactions/transfer
-    GW->>TS: Forward request
-    TS->>AS: Deduct sender balance (OpenFeign)
-    AS-->>TS: 200 OK — balance deducted
-    TS->>TS: Save transaction (status: PROCESSING)
-    TS->>KF: Publish transaction.initiated
-    TS-->>User: 201 Created — status: PROCESSING
-
-    KF->>FS: transaction.initiated received
-    FS->>FS: Run fraud checks
-    FS->>KF: Publish fraud.check.clean
-
-    KF->>TS: fraud.check.clean received
-    TS->>TS: Mark COMPLETED
-    TS->>KF: Publish transaction.completed
-
-    KF->>AS: Credit receiver balance
-```
-
-1. Sender's balance is **debited synchronously** via Feign before anything else.
-2. A `transaction.initiated` event is published. The API returns `201 PROCESSING` to the client immediately.
-3. The fraud service picks it up, runs checks, and publishes `fraud.check.clean`.
-4. Transaction service marks it `COMPLETED` and publishes `transaction.completed`.
-5. Account service credits the receiver.
-
----
-
-### When Fraud is Suspected → OTP Challenge
-
-If fraud checks flag a transaction, the flow branches:
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant TS as Transaction Service
-    participant RD as Redis
-    participant NS as Notification Service
-    participant AS as Account Service
-    participant KF as Kafka
-
-    KF->>TS: verification.required received
-    TS->>RD: Store OTP (6-digit, TTL: 5 min)
-    TS->>TS: Mark PENDING_VERIFICATION
-    TS->>KF: Publish transaction.otp.generated
-    KF->>NS: Deliver OTP alert to user
-
-    alt Correct OTP submitted in time
-        User->>TS: POST /transactions/{id}/verify?otp=XXXXXX
-        TS->>RD: Validate OTP
-        TS->>TS: Mark COMPLETED
-        TS->>KF: Publish transaction.completed
-        KF->>AS: Credit receiver
-    else Wrong OTP or OTP expired
-        User->>TS: POST /transactions/{id}/verify?otp=000000
-        TS->>KF: Publish fraud.detected
-        KF->>AS: Block sender account
-        TS->>AS: Credit back sender (SAGA compensation)
-        TS->>TS: Mark FLAGGED
-        TS->>KF: Publish transaction.refunded
-    end
-```
-
-The **SAGA compensation** is the refund step — if the OTP check fails, we restore the sender's balance by crediting it back synchronously.
-
----
-
-### Transaction States
-
-```
-PROCESSING  ──(fraud clean)──────────────────────► COMPLETED
-PROCESSING  ──(fraud flagged)────────────────────► PENDING_VERIFICATION
-PENDING_VERIFICATION  ──(correct OTP)────────────► COMPLETED
-PENDING_VERIFICATION  ──(wrong OTP / expired)────► FLAGGED  (+refund to sender)
-```
-
----
-
-## Fraud Detection
-
-Every transaction goes through three checks inside `fraud-detection-service`:
-
-```mermaid
-flowchart TD
-    A([Incoming transaction]) --> B
-
-    B["Check 1: Velocity\nMore than 5 transactions in 60s?\nRedis counter with 60s TTL"]
-    B -->|fail| E
-    B -->|pass| C
-
-    C["Check 2: Amount Spike\nAmount > 3x rolling average?\nRedis running average"]
-    C -->|fail| E
-    C -->|pass| D
-
-    D["Check 3: Balance Depletion\nAmount > 90% of account balance?\nFeign call to account-service"]
-    D -->|fail| E
-    D -->|pass| F
-
-    E([Publish: verification.required\nOTP challenge triggered])
-    F([Publish: fraud.check.clean\nTransaction auto-completes])
-```
-
-**Why three checks?**
-- **Velocity** — catches scripted/bot-driven rapid drain attacks.
-- **Amount spike** — flags transfers that are unusually large compared to the account's historical behaviour.
-- **Balance depletion** — catches one-shot wipeouts even if the raw amount looks normal.
-
----
-
-## Rate Limiting
-
-Configured at the API Gateway using Spring Cloud Gateway + Redis Token Bucket:
-
-| Route | Replenish Rate | Burst Capacity |
-| :--- | :---: | :---: |
-| `/api/v1/accounts/**` | 10 req/s | 20 |
-| `/api/v1/transactions/**` | 10 req/s | 20 |
-| `/api/v1/payments/**` | 5 req/s | 10 |
-
-Rate limiting is per IP address. Exceeding limits returns `HTTP 429`.
-
----
-
-## Razorpay Integration
-
-The `payment-service` handles external payment deposits:
-
-1. Client calls `POST /api/v1/payments/create-order` with an amount.
-2. Service creates a Razorpay order (converts INR → paise: `amount × 100`).
-3. Client uses the returned `razorpayOrderId` to complete payment on the frontend.
-4. Razorpay sends a webhook (`payment.captured` or `payment.failed`) to `POST /api/v1/payments/webhook`.
-5. Service updates the payment record and publishes a Kafka event for notifications.
-
----
-
-## Kafka Topics
-
-| Topic | Published by | Consumed by | When |
-| :--- | :--- | :--- | :--- |
-| `transaction.initiated` | transaction-service | fraud-detection-service | Transfer request received |
-| `fraud.check.clean` | fraud-detection-service | transaction-service | All fraud checks pass |
-| `verification.required` | fraud-detection-service | transaction-service | A fraud check triggers |
-| `transaction.otp.generated` | transaction-service | notification-service | OTP has been generated |
-| `transaction.completed` | transaction-service | account-service, notification-service | Transfer completed |
-| `fraud.detected` | transaction-service | account-service, notification-service | Wrong OTP submitted |
-| `transaction.refunded` | transaction-service | notification-service | SAGA compensation executed |
-| `payment.completed` | payment-service | notification-service | Razorpay payment captured |
-| `payment.failed` | payment-service | notification-service | Razorpay payment failed |
-
----
-
-## Database Schema
-
-Each service has its own isolated database, created automatically from `init.sql` on Docker startup.
-
-### `account_db` — `accounts`
-
-| Column | Type | Notes |
-| :--- | :--- | :--- |
-| `id` | VARCHAR(36) | UUID, primary key |
-| `account_number` | VARCHAR(12) | Unique, cryptographically generated |
-| `account_holder_name` | VARCHAR(255) | |
-| `email` | VARCHAR(255) | Unique |
-| `phone` | VARCHAR(20) | |
-| `account_type` | ENUM | `SAVINGS`, `CURRENT` |
-| `status` | ENUM | `ACTIVE`, `BLOCKED`, `SUSPENDED`, `CLOSED` |
-| `balance` | DECIMAL(15,2) | |
-| `daily_transaction_limit` | DECIMAL(15,2) | ₹1,00,000 (SAVINGS), ₹5,00,000 (CURRENT) |
-| `created_at`, `updated_at` | TIMESTAMP | |
-
-### `transaction_db` — `transactions`
-
-| Column | Type | Notes |
-| :--- | :--- | :--- |
-| `id` | VARCHAR(36) | UUID, primary key |
-| `sender_account_number` | VARCHAR(255) | |
-| `receiver_account_number` | VARCHAR(255) | |
-| `amount` | DECIMAL(15,2) | |
-| `type` | ENUM | `TRANSFER`, `DEPOSIT`, `WITHDRAWAL`, `PAYMENT` |
-| `status` | ENUM | `PENDING`, `PROCESSING`, `PENDING_VERIFICATION`, `COMPLETED`, `FAILED`, `FLAGGED` |
-| `reference_number` | VARCHAR(36) | UUID |
-| `failure_reason` | VARCHAR(255) | Populated on `FLAGGED`/`FAILED` |
-| `created_at`, `completed_at` | TIMESTAMP | |
-
-### `payment_db` — `payments`
-
-| Column | Type | Notes |
-| :--- | :--- | :--- |
-| `id` | VARCHAR(36) | UUID, primary key |
-| `razorpay_order_id` | VARCHAR(255) | From Razorpay API |
-| `razorpay_payment_id` | VARCHAR(255) | Set after webhook |
-| `account_number` | VARCHAR(255) | |
-| `amount` | DECIMAL(15,2) | |
-| `currency` | VARCHAR(10) | `INR` |
-| `status` | ENUM | `CREATED`, `PENDING`, `COMPLETED`, `FAILED`, `REFUNDED` |
-| `failure_reason` | VARCHAR(255) | |
-| `created_at`, `updated_at` | TIMESTAMP | |
-
----
-
-## API Reference
-
-All endpoints are available through the API Gateway on port `8080`, or directly on each service's port.
-
-### Account Service — `/api/v1/accounts`
-
-<details>
-<summary><strong>POST</strong> /api/v1/accounts — Create account</summary>
-
-**Request:**
-```json
-{
-  "accountHolderName": "John Doe",
-  "email": "john.doe@example.com",
-  "phone": "+919876543210",
-  "accountType": "SAVINGS",
-  "initialDeposit": 25000.00
-}
-```
-
-**Response `201 Created`:**
-```json
-{
-  "id": "e7b0c3fa-774f-4ab3-9c88-123456789abc",
-  "accountNumber": "049182736451",
-  "accountHolderName": "John Doe",
-  "email": "john.doe@example.com",
-  "accountType": "SAVINGS",
-  "status": "ACTIVE",
-  "balance": 25000.00,
-  "dailyTransactionLimit": 100000.00,
-  "createdAt": "2026-09-18T10:30:00"
-}
-```
-</details>
-
-<details>
-<summary><strong>GET</strong> /api/v1/accounts/{accountNumber} — Get account details</summary>
-
-**Response `200 OK`:**
-```json
-{
-  "accountNumber": "049182736451",
-  "accountHolderName": "John Doe",
-  "email": "john.doe@example.com",
-  "status": "ACTIVE",
-  "balance": 25000.00
-}
-```
-</details>
-
-<details>
-<summary><strong>GET</strong> /api/v1/accounts/{accountNumber}/balance — Get balance</summary>
-
-**Response `200 OK`:** `25000.00`
-</details>
-
-<details>
-<summary><strong>PUT</strong> /api/v1/accounts/{accountNumber}/block — Block account</summary>
-
-**Response `200 OK`:** `Account blocked successfully`
-</details>
-
----
-
-### Transaction Service — `/api/v1/transactions`
-
-<details>
-<summary><strong>POST</strong> /api/v1/transactions/transfer — Initiate transfer</summary>
-
-**Request:**
-```json
-{
-  "senderAccountNumber": "049182736451",
-  "receiverAccountNumber": "098765432109",
-  "amount": 5000.00,
-  "description": "Consulting Fee"
-}
-```
-
-**Response `201 Created`:**
-```json
-{
-  "id": "c85d89b1-b924-4f22-a58f-28782a173bd9",
-  "senderAccountNumber": "049182736451",
-  "receiverAccountNumber": "098765432109",
-  "amount": 5000.00,
-  "type": "TRANSFER",
-  "status": "PROCESSING",
-  "description": "Consulting Fee",
-  "referenceNumber": "8c42a450-4822-4876-9da8-a006bb0b9e84",
-  "createdAt": "2026-09-18T10:35:00",
-  "completedAt": null
-}
-```
-
-> Status starts as `PROCESSING`. Poll `GET /transactions/{id}` to check final status.
-</details>
-
-<details>
-<summary><strong>POST</strong> /api/v1/transactions/{id}/verify?otp={otp} — Submit OTP</summary>
-
-**Correct OTP — Response `200 OK`:**
-```json
-{
-  "id": "c85d89b1-b924-4f22-a58f-28782a173bd9",
-  "status": "COMPLETED",
-  "completedAt": "2026-09-18T10:36:12"
-}
-```
-
-**Wrong OTP — Response `200 OK`:**
-```json
-{
-  "id": "c85d89b1-b924-4f22-a58f-28782a173bd9",
-  "status": "FLAGGED",
-  "failureReason": "Wrong OTP entered - transaction cancelled, account blocked for security - SAGA Compensation executed, amount refunded"
-}
-```
-</details>
-
-<details>
-<summary><strong>GET</strong> /api/v1/transactions/{id} — Get transaction by ID</summary>
-
-Returns the standard transaction object.
-</details>
-
-<details>
-<summary><strong>GET</strong> /api/v1/transactions/account/{accountNumber} — Transaction history</summary>
-
-**Response `200 OK`:**
-```json
-[
-  {
-    "id": "c85d89b1-b924-4f22-a58f-28782a173bd9",
-    "senderAccountNumber": "049182736451",
-    "receiverAccountNumber": "098765432109",
-    "amount": 5000.00,
-    "status": "COMPLETED",
-    "createdAt": "2026-09-18T10:35:00"
-  }
-]
-```
-</details>
-
----
-
-### Payment Service — `/api/v1/payments`
-
-<details>
-<summary><strong>POST</strong> /api/v1/payments/create-order — Create Razorpay order</summary>
-
-**Request:**
-```json
-{
-  "accountNumber": "049182736451",
-  "amount": 1500.00,
-  "description": "Wallet Load via Razorpay"
-}
-```
-
-**Response `201 Created`:**
-```json
-{
-  "paymentId": "f9a1e8d4-55cc-44ee-b7d1-332211aabbcc",
-  "razorpayOrderId": "order_OG72hKabc123",
-  "amount": 1500.00,
-  "currency": "INR",
-  "keyId": "rzp_test_your_key_id",
-  "status": "CREATED"
-}
-```
-</details>
-
-<details>
-<summary><strong>POST</strong> /api/v1/payments/webhook — Razorpay webhook receiver</summary>
-
-Accepts standard Razorpay webhook JSON (`payment.captured` or `payment.failed`).
-
-**Response `200 OK`:** `Webhook processed`
-</details>
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-| :--- | :--- |
-| Language | Java 25 (compatible with Java 21 LTS) |
-| Framework | Spring Boot 4.1.1, Spring Cloud 2025.1.2 |
-| API Gateway | Spring Cloud Gateway (WebFlux / Netty) |
-| Service Communication | Spring Cloud OpenFeign (sync), Apache Kafka (async) |
-| Message Broker | Apache Kafka 7.4.0 (Confluent) + Zookeeper |
-| Database | MySQL 8.0, Spring Data JPA / Hibernate 6 |
-| Cache / State | Redis 7 (Lettuce driver) |
-| Payments | Razorpay Java SDK 1.4.6 |
-| DevOps | Docker, Docker Compose v3.8, Maven Wrapper |
-| Observability | Spring Boot Actuator |
-
----
-
-## Project Structure
-
-```
-bankingSystemManthan/
-├── .env.example
-├── docker-compose.yml
-├── init.sql                              # Creates account_db, transaction_db, payment_db
-│
-├── api-gateway/
-│   └── src/.../config/RateLimiterConfig.java
-│
-├── account-service/
-│   └── src/.../
-│       ├── controller/AccountController.java
-│       ├── model/Account.java
-│       └── service/AccountService.java
-│
-├── transaction-service/
-│   └── src/.../
-│       ├── client/AccountServiceClient.java      # Feign client
-│       ├── controller/TransactionController.java
-│       ├── service/TransactionService.java
-│       └── service/TransactionEventConsumer.java
-│
-├── fraud-detection-service/
-│   └── src/.../
-│       ├── client/AccountServiceClient.java      # Feign client
-│       └── service/FraudDetectionService.java
-│
-├── payment-service/
-│   └── src/.../
-│       ├── controller/PaymentController.java
-│       └── service/PaymentService.java
-│
-└── notification-service/
-    └── src/.../service/NotificationService.java
-```
-
----
-
-## Local Setup
-
-### Prerequisites
-
-- **Java 21 or 25** — `java -version`
-- **Maven 3.9+** — `mvn -version`
-- **Docker + Docker Compose** — `docker --version`
-
----
-
-### 1. Clone the repo
+Use Node.js 22.12+ and npm. The demo runs entirely in the browser. You can explore it without Docker, Java or Razorpay credentials.
 
 ```bash
 git clone https://github.com/Manthan-Sagar/Digital-Banking-System-Microservices.git
-cd Digital-Banking-System-Microservices
-```
-
-### 2. Set up environment variables
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` with your credentials:
-
-```properties
-MYSQL_HOST_PORT=3388
-REDIS_HOST_PORT=6379
-KAFKA_HOST_PORT=29092
-
-RAZORPAY_KEY_ID=rzp_test_your_key_id
-RAZORPAY_KEY_SECRET=your_razorpay_secret
-RAZORPAY_WEBHOOK_SECRET=your_webhook_secret
-```
-
-### 3. Start infrastructure
-
-```bash
-docker compose up -d
-docker compose ps   # verify all containers are healthy
-```
-
-Expected containers: `banking-mysql` (3388), `banking-redis` (6379), `banking-zookeeper` (2181), `banking-kafka` (29092)
-
-### 4. Start the services
-
-Open a terminal for each service:
-
-```bash
-# Terminal 1
-cd account-service && ./mvnw spring-boot:run
-
-# Terminal 2
-cd transaction-service && ./mvnw spring-boot:run
-
-# Terminal 3
-cd fraud-detection-service && ./mvnw spring-boot:run
-
-# Terminal 4
-cd payment-service && ./mvnw spring-boot:run
-
-# Terminal 5
-cd notification-service && ./mvnw spring-boot:run
-
-# Terminal 6
-cd api-gateway && ./mvnw spring-boot:run
-```
-
-> **Windows:** replace `./mvnw` with `mvnw.cmd`
-
----
-
-### 5. Run the ApexBank dashboard
-
-With Node.js 22.12+ or 24 installed, run these commands from the project root.
-
-```bash
-cd frontend
+cd Digital-Banking-System-Microservices/frontend
 npm ci
 npm run dev
 ```
 
-Open the local URL printed by Vite. Demo mode works without Docker or the Java services. Reloading clears simulated activity.
+Open the URL Vite prints, usually [localhost:5173](http://localhost:5173). Select a recipient under **Quick transfer**, enter an amount and review the transfer. The balance, recent activity and spending chart update together. Reloading clears simulated activity.
 
-For live data, choose **Accounts → Connect account** or **Create account**. Vite proxies `/api/v1` to `http://127.0.0.1:8080` by default. Set `APEX_GATEWAY` to override it. The browser remembers the account number in session storage. Account lookup has no authentication, so keep this setup local.
+> [!IMPORTANT]
+> This project is for local development with test data. Account lookup uses a 12-digit number without authentication. The notification service prints OTPs to its log, and the payment webhook does not verify signatures. Keep the services private and use test credentials only.
 
-The history API lists outgoing transfers. Open a pending transfer to enter the OTP from the notification service log. Payments show checkout activity for the current session. For final payment status, configure Razorpay to deliver webhooks to `/api/v1/payments/webhook` on the gateway.
+## Run the backend
 
-Run `npm run build` for a production bundle. Run `npm test` with Google Chrome installed to check the dashboard with Playwright. The tests use simulated data and a stubbed checkout.
+Start with **JDK 25**, **Maven 3.9+** and **Docker Compose v2**. Run the commands below from the repository root. Leave Vite running in its own terminal.
 
-Demo portraits come from [Random User Generator](https://randomuser.me/photos).
+### 1. Start MySQL, Redis and Kafka
 
----
-
-## Testing the Flows
-
-### 1. Create two accounts
+Use the example environment file on a fresh checkout. If you already have a `.env`, keep it and check the port settings.
 
 ```bash
-# Alice (sender)
-curl -X POST http://localhost:8080/api/v1/accounts \
-  -H "Content-Type: application/json" \
-  -d '{
-    "accountHolderName": "Alice Johnson",
-    "email": "alice@example.com",
-    "phone": "+919876543210",
-    "accountType": "SAVINGS",
-    "initialDeposit": 100000.00
-  }'
-
-# Bob (receiver)
-curl -X POST http://localhost:8080/api/v1/accounts \
-  -H "Content-Type: application/json" \
-  -d '{
-    "accountHolderName": "Bob Smith",
-    "email": "bob@example.com",
-    "phone": "+919876543211",
-    "accountType": "SAVINGS",
-    "initialDeposit": 10000.00
-  }'
+cp .env.example .env
+docker compose up -d
+docker compose ps
 ```
 
-Note down the `accountNumber` from each response.
+In PowerShell, use `Copy-Item .env.example .env` for the first command. The example sets MySQL to **3388**, Redis to **6379** and Kafka to **29092**. The Spring services expect these ports. On first startup, MySQL runs [init.sql](init.sql) to create three databases. Compose also starts ZooKeeper for Kafka.
 
----
+### 2. Start the Spring services
 
-### 2. Normal transfer (fraud checks pass)
+Run each command in a separate terminal. The five processes below support account creation, transfers and OTP verification. Payments are optional.
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/transactions/transfer \
-  -H "Content-Type: application/json" \
-  -d '{
-    "senderAccountNumber": "<ALICE_ACCOUNT>",
-    "receiverAccountNumber": "<BOB_ACCOUNT>",
-    "amount": 2000.00,
-    "description": "Dinner Split"
-  }'
+mvn -f account-service/pom.xml spring-boot:run
+mvn -f fraud-detection-service/pom.xml spring-boot:run
+mvn -f notification-service/pom.xml spring-boot:run
+mvn -f transaction-service/pom.xml spring-boot:run
+mvn -f api-gateway/pom.xml spring-boot:run
 ```
 
-Expected: Alice debited → fraud checks pass → Bob credited → notifications logged.
+| Service | Port | Responsibility |
+| --- | ---: | --- |
+| [API gateway](api-gateway/) | 8080 | Routes requests and limits traffic by IP using Redis |
+| [Account](account-service/) | 8081 | Owns both accounts, balances and account status in `account_db` |
+| [Transaction](transaction-service/) | 8082 | Records transfers in `transaction_db`, manages OTPs and issues refunds |
+| [Payment](payment-service/) | 8083 | Stores Razorpay orders and webhook outcomes in `payment_db` |
+| [Fraud detection](fraud-detection-service/) | 8084 | Checks transfer frequency, amount history and remaining balance |
+| [Notification](notification-service/) | 8085 | Consumes Kafka events and logs alerts and verification codes |
 
----
+Check [gateway health](http://localhost:8080/actuator/health). Each service also exposes `/actuator/health` on its own port. Vite proxies `/api/v1` to `http://127.0.0.1:8080`. Set `APEX_GATEWAY` before starting Vite to change that destination.
 
-### 3. Suspicious transfer → OTP challenge → success
+### 3. Verify a transfer in the dashboard
 
-Send a large amount (triggers the >90% balance check):
+1. Under **Accounts → Create account**, create a recipient with ₹10,000. Copy the generated account number.
+2. Create a sender with a different email and ₹10,000. The dashboard switches to the new account.
+3. Use **Send money** to transfer ₹100 to the recipient. Wait for completion, then send ₹500 to the same account. The second transfer exceeds three times the first amount and should ask for an OTP.
+4. Read the six-digit code in the notification service terminal and enter it in the pending transfer. After the credit settles, the sender should have **₹9,400**. Use **Accounts → Connect account** to confirm the recipient has **₹10,600**.
+
+The history API returns outgoing transfers only. The dashboard remembers the connected account number in session storage. Use the account menu to return to demo mode.
+
+### Optional Razorpay checkout
+
+Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET` in the payment service’s process environment or IDE run configuration. Docker Compose reads `.env` for its containers. Maven processes started separately need their own environment variables.
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/transactions/transfer \
-  -H "Content-Type: application/json" \
-  -d '{
-    "senderAccountNumber": "<ALICE_ACCOUNT>",
-    "receiverAccountNumber": "<BOB_ACCOUNT>",
-    "amount": 95000.00,
-    "description": "High Value Transfer"
-  }'
+mvn -f payment-service/pom.xml spring-boot:run
 ```
 
-Check the notification-service logs for the OTP, then verify:
+**Payments → Make payment** creates an INR order and opens Razorpay Checkout. The browser shows checkout activity for the current session. The payment service updates its record only when it receives a `payment.captured` or `payment.failed` webhook. A remote provider cannot deliver directly to localhost. Payment events generate notifications and do not credit the account balance.
+
+### Stop the application
+
+Stop Vite and the Spring processes with Ctrl+C, then run `docker compose down` in the repository root. The named MySQL volume retains local accounts and transactions.
+
+## How transfers work
+
+The transfer follows a choreography-based saga. The transaction service calls the account service synchronously through OpenFeign to debit the sender. Kafka carries the screening decision and the instructions to credit the receiver. A failed OTP check triggers a compensating credit to the sender.
+
+```mermaid
+sequenceDiagram
+    participant UI as Dashboard via gateway
+    participant TX as Transaction
+    participant AC as Account
+    participant K as Kafka
+    participant FD as Fraud detection
+    participant N as Notification
+
+    UI->>TX: Submit transfer
+    TX->>AC: Debit sender
+    AC-->>TX: Debit confirmed
+    TX->>TX: Save PROCESSING
+    TX->>K: transaction.initiated
+    TX-->>UI: 201 PROCESSING with transfer ID
+    K->>FD: Screen transfer
+    FD->>AC: Read remaining balance
+    alt Screening passes
+        FD->>K: fraud.check.clean
+        K->>TX: Approve transfer
+    else Verification required
+        FD->>K: verification.required
+        K->>TX: Request OTP
+        TX->>TX: Store OTP in Redis for 5 minutes
+        TX->>K: transaction.otp.generated
+        K->>N: Log verification code
+        UI->>TX: Submit OTP
+    end
+    alt Approved or correct OTP
+        TX->>TX: Save COMPLETED
+        TX->>K: transaction.completed
+        K->>AC: Credit recipient
+        K->>N: Log completion
+    else Wrong or expired OTP
+        TX->>AC: Refund sender
+        TX->>K: transaction.refunded
+        K->>N: Log refund
+    end
+```
+
+**A `COMPLETED` record can appear before the recipient receives the funds.** The account service applies the credit when it consumes `transaction.completed`. The benchmark checks both balances independently to catch missing or duplicate credits.
+
+### Fraud checks and compensation
+
+The [fraud service](fraud-detection-service/src/main/java/com/banking/frauddetectionservice/service/FraudDetectionService.java) requests an OTP when a transfer crosses any [configured threshold](fraud-detection-service/src/main/resources/application.yml).
+
+- A sender exceeds five transfers in a 60-second window.
+- The amount exceeds three times the sender’s stored average. Each update gives equal weight to the previous average and the latest amount.
+- The amount exceeds 90% of the sender’s positive **post-debit** balance.
+
+A wrong OTP triggers a refund and a `fraud.detected` event that blocks the sender’s account. Redis expires the code after five minutes. A verification attempt after expiry triggers the refund. Expiry alone does not run a cancellation job. Replaying verification after the transfer has left the pending state returns `409`.
+
+## Reproduce the benchmark
+
+The isolated runner needs Python 3.10+, Java 25, Maven and Docker Compose. It builds the services, starts disposable infrastructure on separate ports, warms each mode, checks individual balances and removes its containers on exit. It bypasses the gateway so the IP limiter does not cap the load. You can leave the regular banking stack stopped.
 
 ```bash
-curl -X POST "http://localhost:8080/api/v1/transactions/<TRANSACTION_ID>/verify?otp=<OTP>"
+# Quick comparison
+python benchmark/scripts/run_suite.py
+
+# Matched load profiles, fraud outage, consumer scaling and dashboards
+python benchmark/scripts/run_suite.py --http-first --profiles normal heavy spike --outage --scaling --observe --hold
 ```
 
----
+The load profiles use a local k6 installation or its Docker image. With `--observe`, open [Grafana](http://127.0.0.1:33000/d/banking-kafka-benchmark) to compare API latency, credit rates, consumer lag and JVM resource usage. With `--hold`, press Enter when you finish inspecting the dashboard.
 
-### 4. Wrong OTP → SAGA compensation
+- [Benchmark guide](benchmark/README.md) covers prerequisites, ports, workloads and interpretation.
+- [Measured results](benchmark/RESULTS.md) includes response percentiles, outage recovery and the one-versus-three consumer trial.
+- Each run writes a comparison and JSON reports under `benchmark/results/<run ID>/`. Raw logs and manifests stay out of Git.
 
-Submit an incorrect OTP:
+## API reference
+
+The gateway base URL is `http://localhost:8080/api/v1`. Send JSON bodies with `Content-Type: application/json`. Keep account numbers as strings to preserve leading zeroes.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| POST | `/accounts` | Create a savings, current or fixed deposit account |
+| GET | `/accounts/{number}` | Look up account details |
+| GET | `/accounts/{number}/balance` | Read the current balance in INR |
+| POST | `/transactions/transfer` | Start a transfer and return its ID |
+| GET | `/transactions/{id}` | Check status, reference number and failure reason |
+| GET | `/transactions/account/{number}` | List outgoing transfers, newest first |
+| POST | `/transactions/{id}/verify?otp={code}` | Verify a pending transfer |
+| POST | `/payments/create-order` | Create a Razorpay order |
+| POST | `/payments/webhook` | Receive a payment event |
+
+<details>
+<summary>Example request bodies</summary>
+
+**Create an account** with `POST /accounts`. The supported types are `SAVINGS`, `CURRENT` and `FIXED_DEPOSIT`.
+
+```json
+{
+  "accountHolderName": "Aarav Mehta",
+  "email": "aarav@example.com",
+  "phone": "9000000000",
+  "accountType": "SAVINGS",
+  "initialDeposit": 10000
+}
+```
+
+**Send money** with `POST /transactions/transfer`. Substitute the two account numbers returned by the account service.
+
+```json
+{
+  "senderAccountNumber": "001234567890",
+  "receiverAccountNumber": "009876543210",
+  "amount": 100,
+  "description": "Dinner"
+}
+```
+
+**Create a payment order** with `POST /payments/create-order`. The service converts rupees to paise before calling Razorpay.
+
+```json
+{
+  "accountNumber": "001234567890",
+  "amount": 499.50,
+  "description": "Test checkout"
+}
+```
+
+</details>
+
+The account service also accepts `PUT` requests at `/accounts/{number}/block`, `/accounts/{number}/deduct?amount=…` and `/accounts/{number}/credit?amount=…` for orchestration. Direct balance changes bypass the transfer workflow. The gateway allows 10 requests/s per IP on each account and transaction route, with a burst of 20. Payments allow 5 requests/s with a burst of 10.
+
+## Tests
+
+Run the focused backend and benchmark tests from the repository root.
 
 ```bash
-curl -X POST "http://localhost:8080/api/v1/transactions/<TRANSACTION_ID>/verify?otp=000000"
+mvn -f account-service/pom.xml -Dtest=AccountCreditMetricsTest test
+mvn -f transaction-service/pom.xml -Dtest=TransactionServiceHttpModeTest test
+python -m unittest discover -s benchmark/tests -v
 ```
 
-Expected: Alice's money is refunded, her account is blocked, notification logged.
-
----
-
-### 5. Razorpay payment order
+The [Playwright tests](frontend/tests/dashboard.spec.js) use an installed copy of Google Chrome, simulated account responses and a stubbed checkout. They cover transfers, search, mobile layout, connection failures and Razorpay order creation.
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/payments/create-order \
-  -H "Content-Type: application/json" \
-  -d '{
-    "accountNumber": "<ALICE_ACCOUNT>",
-    "amount": 500.00,
-    "description": "Deposit via UPI"
-  }'
+cd frontend
+npm ci
+npm test
+npm run build
 ```
 
-Returns a `razorpayOrderId`. Use the Razorpay test dashboard to simulate a webhook.
+## Known limits
 
----
+- **Concurrent transfers.** Balance updates use read-modify-write operations without row locking or version checks. The benchmark uses separate account pairs, so its results do not cover multiple simultaneous debits from the same account.
+- **Message delivery.** Some Kafka listeners catch errors and log them. A handler failure can leave a transfer unresolved even though a stopped consumer can catch up after restart. Retry handling, dead-letter topics and idempotent credits remain open work.
+- **Access control.** Authentication, account ownership checks and signed webhook verification are still needed before exposing the API. The current notification service logs messages locally instead of delivering email or SMS.
 
-## Roadmap
-
-- [ ] **Distributed tracing** — OpenTelemetry + Grafana Tempo / Zipkin
-- [ ] **Authentication** — Spring Security + OAuth2 / Keycloak JWT at the gateway
-- [ ] **Dead Letter Queues** — Kafka DLT for failed message processing
-- [ ] **Idempotent consumers** — Redis deduplication keys to prevent duplicate credits on retry
-- [ ] **Kubernetes** — Helm charts + K8s manifests for production deployment
-
----
-
-## Author
-
-**Manthan Sagar**
-- GitHub: [@Manthan-Sagar](https://github.com/Manthan-Sagar)
+Built by [Manthan Sagar](https://github.com/Manthan-Sagar). Demo portraits from [Random User Generator](https://randomuser.me/photos).
