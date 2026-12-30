@@ -6,21 +6,6 @@ ApexBank is a local banking application built with **Java 25, Spring Boot 4.1.1 
 
 ![ApexBank demo dashboard showing an INR balance, quick transfers, recent transactions and spending over seven days](docs/dashboard.png)
 
-## Why Kafka?
-
-What happens when the bank debits the sender **while fraud screening is offline**? ApexBank includes a synchronous HTTP version of the transfer flow so you can run the same experiment with and without Kafka carrying the transfer events.
-
-| Fraud service offline | Kafka, the default | Synchronous HTTP, benchmark only |
-| --- | --- | --- |
-| Submit eight transfers | All eight returned `201 PROCESSING` | All eight returned `503` |
-| While screening was unavailable | Eight transfers queued for screening | All eight senders received refunds |
-| After restart | All eight recipients were credited and consumer lag returned to zero | The original requests stayed failed |
-| Four new transfers after recovery | Four completed | Four completed |
-
-In the [local benchmark](benchmark/RESULTS.md), the runner confirmed all eight Kafka credits within **18.28 seconds** of starting recovery, including JVM startup. Across six separate k6 load runs, all **2,527 transfers** reconciled against individual sender and recipient balances.
-
-Kafka had a lower median API response time in all three workloads, but a higher p95 at normal load. The two APIs respond at different points in the transfer. These measurements show how long the client waits for a response. They do not establish which path settles money faster.
-
 ## Try the dashboard
 
 Use Node.js 22.12+ and npm. The demo runs entirely in the browser. You can explore it without Docker, Java or Razorpay credentials.
